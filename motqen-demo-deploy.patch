@@ -1,0 +1,143 @@
+diff --git a/.env.example b/.env.example
+index c0b7af5..f4e07ae 100644
+--- a/.env.example
++++ b/.env.example
+@@ -94,3 +94,10 @@ CRON_ESCROW_RELEASE_CRON_INTERVAL=
+ # If omitted, push notifications are disabled and the server will continue to run.
+ # ===========================================
+ FIREBASE_SERVICE_ACCOUNT=
++
++# ===========================================
++# Demo mode (optional)
++# DEMO_MODE=true disables OTP delivery (SMS/WhatsApp) and returns the code in the
++# /auth/otp/send response as `data.devOtp`. Use only for public demos, never in production.
++# ===========================================
++DEMO_MODE=false
+diff --git a/README.md b/README.md
+index f982189..672fbbf 100644
+--- a/README.md
++++ b/README.md
+@@ -695,6 +695,20 @@ Online/offline status is tracked in Redis with TTL. Socket connection/disconnect
+ 
+ ---
+ 
++## Demo mode
++
++Set `DEMO_MODE=true` to run this API as a public demo. OTP delivery over SMS and WhatsApp is disabled in that mode: `POST /auth/otp/send` returns the generated code as `data.devOtp` and logs it, so a reviewer can sign in without a phone. Never enable it in production.
++
++What a demo deployment can and cannot do without credentials:
++
++| Capability | Without credentials |
++| --- | --- |
++| OTP sign-in | Works - the code comes back in the response |
++| SMS / WhatsApp delivery | Disabled |
++| Push notifications | Disabled (no Firebase service account; the server logs a warning and keeps running) |
++| Paymob payments | Disabled until Paymob keys are set |
++| Image upload | Disabled until Cloudinary keys are set (this also blocks registration and the user seeds) |
++
+ ## External Providers
+ 
+ | Provider | Purpose | Config |
+diff --git a/src/controllers/AuthController.ts b/src/controllers/AuthController.ts
+index deb29ea..56cc746 100644
+--- a/src/controllers/AuthController.ts
++++ b/src/controllers/AuthController.ts
+@@ -58,9 +58,19 @@ export const requestOTP = asyncHandler<RequestOTPResponseDTO, RequestOTPRequestD
+ 
+   const { cooldown } = await rateLimitService.incrementSend(phoneNumber, method, deviceId);
+ 
+-  await authService.requestOTP(phoneNumber, method);
++  const otp = await authService.requestOTP(phoneNumber, method);
+ 
+-  res.status(200).send({ status: 'success', message: 'OTP sent successfully', data: { phoneNumber, method, cooldown } });
++  res.status(200).send({
++    status: 'success',
++    message: 'OTP sent successfully',
++    data: {
++      phoneNumber,
++      method,
++      cooldown,
++      // Demo mode only: delivery is disabled, so the code is returned instead of sent.
++      ...(process.env.DEMO_MODE === 'true' ? { devOtp: otp } : {}),
++    },
++  });
+ });
+ 
+ /**
+diff --git a/src/providers/SendOTPProvider.ts b/src/providers/SendOTPProvider.ts
+index 8c21cdb..e66cf7f 100644
+--- a/src/providers/SendOTPProvider.ts
++++ b/src/providers/SendOTPProvider.ts
+@@ -19,13 +19,20 @@ const { accountSid, authToken, virtualNumber } = environment.twilio;
+  * await SendOTPProvider('SMS', '123456', '+201234567890');
+  */
+ export default async function (method: Method, OTP: string, phoneNumber: string) {
+-  if (environment.nodeEnv === 'development') {
++  const demoMode = process.env.DEMO_MODE === 'true';
++
++  if (environment.nodeEnv === 'development' || demoMode) {
+     logger.info(`OTP: ${OTP} for ${phoneNumber} via ${method}`);
+   }
++
++  // Demo deployments do not deliver OTPs. The code is returned in the /auth/otp/send
++  // response instead (see AuthController) so a reviewer can sign in without SMS or WhatsApp.
++  if (demoMode) return;
++
+   if (method === 'SMS') {
+     // await sendViaSMS(`Your OTP is ${OTP}`, phoneNumber);
+   } else if (method === 'WHATSAPP') {
+-    console.log(`Sending OTP ${OTP} to ${phoneNumber} via WhatsApp`);
++    logger.info(`Sending OTP to ${phoneNumber} via WhatsApp`);
+     await sendMessage(`2${phoneNumber}`, `Your OTP is ${OTP}`);
+   }
+ }
+diff --git a/src/routes/v1/api.ts b/src/routes/v1/api.ts
+index 0261b35..e36e103 100644
+--- a/src/routes/v1/api.ts
++++ b/src/routes/v1/api.ts
+@@ -31,7 +31,8 @@ mainRouter.use(verifyDeviceId, ipRateLimiter);
+ mainRouter.use('/auth', sensitiveIpRateLimiter, authRouter);
+ mainRouter.use('/me', authenticateAccess, isActive, dashboardRouter);
+ mainRouter.use('/chat', authenticateAccess, isActive, chatRouter);
+-mainRouter.use('/workers', workersRouter);
++// Demo hardening: worker search was mounted without authentication. Require a session.
++mainRouter.use('/workers', authenticateAccess, isActive, workersRouter);
+ mainRouter.use('/governments', governmentRouter);
+ mainRouter.use('/specializations', specializationRouter);
+ mainRouter.use('/orders', authenticateAccess, isActive, ordersRouter);
+diff --git a/src/schemas/responses/auth.response.ts b/src/schemas/responses/auth.response.ts
+index 9c31230..0cc8215 100644
+--- a/src/schemas/responses/auth.response.ts
++++ b/src/schemas/responses/auth.response.ts
+@@ -12,6 +12,7 @@ export const RequestOTPResponseSchema = SuccessResponseSchema(z.object({
+   phoneNumber: z.string().describe("e.g. '+201234567890'"),
+   method: z.string().describe("e.g. 'SMS'"),
+   cooldown: z.number().int().describe('Seconds before next request allowed'),
++  devOtp: z.string().optional().describe('Demo mode only: the OTP, returned instead of being delivered'),
+ }),);
+ 
+ export type RequestOTPResponseDTO = z.infer<typeof RequestOTPResponseSchema>;
+diff --git a/src/services/AuthService.ts b/src/services/AuthService.ts
+index 93b6fca..8be6c1e 100644
+--- a/src/services/AuthService.ts
++++ b/src/services/AuthService.ts
+@@ -328,7 +328,7 @@ export default class AuthService extends Service {
+    * Request a new OTP for the given phone number
+    * @description Generates a new OTP and sends it via the specified method
+    */
+-  async requestOTP(phoneNumber: string, method: Method): Promise<boolean> {
++  async requestOTP(phoneNumber: string, method: Method): Promise<string> {
+     const OTP = generateOTP();
+     const hashedOTP = hashOTP(OTP);
+ 
+@@ -340,7 +340,9 @@ export default class AuthService extends Service {
+     if (environment.nodeEnv !== 'development')
+       await this.rateLimitCache.resetVerifyAttempts(phoneNumber, method);
+ 
+-    return true;
++    // Returned so the controller can expose it when DEMO_MODE is on. Callers must not
++    // log or forward this value outside that flag.
++    return OTP;
+   }
+ 
+   /**
