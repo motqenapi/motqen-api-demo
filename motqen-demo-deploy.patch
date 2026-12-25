@@ -1,5 +1,5 @@
 diff --git a/.env.example b/.env.example
-index c0b7af5..f4e07ae 100644
+index c0b7af5..050862d 100644
 --- a/.env.example
 +++ b/.env.example
 @@ -94,3 +94,10 @@ CRON_ESCROW_RELEASE_CRON_INTERVAL=
@@ -13,17 +13,25 @@ index c0b7af5..f4e07ae 100644
 +# /auth/otp/send response as `data.devOtp`. Use only for public demos, never in production.
 +# ===========================================
 +DEMO_MODE=false
+\ No newline at end of file
 diff --git a/README.md b/README.md
-index f982189..672fbbf 100644
+index f982189..ad80f8e 100644
 --- a/README.md
 +++ b/README.md
-@@ -695,6 +695,20 @@ Online/offline status is tracked in Redis with TTL. Socket connection/disconnect
+@@ -695,6 +695,27 @@ Online/offline status is tracked in Redis with TTL. Socket connection/disconnect
  
  ---
  
 +## Demo mode
 +
 +Set `DEMO_MODE=true` to run this API as a public demo. OTP delivery over SMS and WhatsApp is disabled in that mode: `POST /auth/otp/send` returns the generated code as `data.devOtp` and logs it, so a reviewer can sign in without a phone. Never enable it in production.
++
++### WhatsApp delivery in the demo
++
++The demo runs with a linked WhatsApp session, so `POST /auth/otp/send` with `method: WHATSAPP`
++delivers a real message to the number given. In demo mode the code is also returned in the
++response as `data.devOtp`, and SMS is never sent. The project's own OTP rate limiting (per
++phone, per device, and the escalating cooldown) is what bounds sends.
 +
 +What a demo deployment can and cannot do without credentials:
 +
@@ -65,10 +73,19 @@ index deb29ea..56cc746 100644
  
  /**
 diff --git a/src/providers/SendOTPProvider.ts b/src/providers/SendOTPProvider.ts
-index 8c21cdb..e66cf7f 100644
+index 2f948d6..9ec6437 100644
 --- a/src/providers/SendOTPProvider.ts
 +++ b/src/providers/SendOTPProvider.ts
-@@ -19,13 +19,20 @@ const { accountSid, authToken, virtualNumber } = environment.twilio;
+@@ -8,7 +8,7 @@ import AppError from '../errors/AppError.js';
+ import environment from '../configs/environment.js';
+ import { logger } from '../libs/winston.js';
+ import { Method } from '../domain/otp.entity.js';
+-import { sendMessage } from './whatsapp.js';
++import { sendMessage, normalizePhone, isWhatsAppConnected } from './whatsapp.js';
+ 
+ const { accountSid, authToken, virtualNumber } = environment.twilio;
+ 
+@@ -36,14 +36,27 @@ function getClient(): ReturnType<typeof twilio> {
   * await SendOTPProvider('SMS', '123456', '+201234567890');
   */
  export default async function (method: Method, OTP: string, phoneNumber: string) {
@@ -79,18 +96,239 @@ index 8c21cdb..e66cf7f 100644
      logger.info(`OTP: ${OTP} for ${phoneNumber} via ${method}`);
    }
 +
-+  // Demo deployments do not deliver OTPs. The code is returned in the /auth/otp/send
-+  // response instead (see AuthController) so a reviewer can sign in without SMS or WhatsApp.
-+  if (demoMode) return;
-+
++  // Demo mode never sends SMS (there is no Twilio balance). WhatsApp delivery works for any
++  // number the caller enters; the only bound on it is the project's own OTP rate limiting.
++  // In demo mode a missing WhatsApp session degrades to "code returned in the response"
++  // instead of failing the request.
    if (method === 'SMS') {
++    if (demoMode) return;
      // await sendViaSMS(`Your OTP is ${OTP}`, phoneNumber);
    } else if (method === 'WHATSAPP') {
 -    console.log(`Sending OTP ${OTP} to ${phoneNumber} via WhatsApp`);
-+    logger.info(`Sending OTP to ${phoneNumber} via WhatsApp`);
-     await sendMessage(`2${phoneNumber}`, `Your OTP is ${OTP}`);
+-    await sendMessage(`2${phoneNumber}`, `Your OTP is ${OTP}`);
++    const normalized = normalizePhone(phoneNumber);
++    if (demoMode && !isWhatsAppConnected()) {
++      logger.warn(`demo: WhatsApp delivery skipped for ${normalized} (socket not connected)`);
++      return;
++    }
++    logger.info(`Sending OTP to ${normalized} via WhatsApp`);
++    await sendMessage(normalized, `Your OTP is ${OTP}`);
    }
  }
+ 
+diff --git a/src/providers/whatsapp.ts b/src/providers/whatsapp.ts
+index 36b8b55..f713d25 100644
+--- a/src/providers/whatsapp.ts
++++ b/src/providers/whatsapp.ts
+@@ -186,12 +186,29 @@ export async function connectWhatsApp(): Promise<void> {
+ 
+ // ─── Send Message ─────────────────────────────────────────
+ 
++/**
++ * Normalise a phone number to WhatsApp JID digits.
++ * Accepts international ('+201234567890', '00201234567890') and local Egyptian ('01234567890')
++ * input. Previously this code blindly prefixed '2', which turned '+201234567890' into
++ * '2201234567890' and made every international number undeliverable.
++ */
++export function normalizePhone(phone: string): string {
++  let digits = (phone || '').replace(/\D/g, '');
++  if (digits.startsWith('00')) digits = digits.slice(2);
++  if (digits.startsWith('0')) digits = `2${digits}`;
++  return digits;
++}
++
++export function isWhatsAppConnected(): boolean {
++  return sock !== null;
++}
++
+ export async function sendMessage(phone: string, message: string): Promise<void> {
+   if (!sock) {
+     throw new Error('WhatsApp not connected');
+   }
+ 
+-  const cleanPhone = phone.replace(/\D/g, '');
++  const cleanPhone = normalizePhone(phone);
+   const jid = `${cleanPhone}@s.whatsapp.net`;
+ 
+   try {
+diff --git a/src/routes/v1/api.ts b/src/routes/v1/api.ts
+index 0261b35..e36e103 100644
+--- a/src/routes/v1/api.ts
++++ b/src/routes/v1/api.ts
+@@ -31,7 +31,8 @@ mainRouter.use(verifyDeviceId, ipRateLimiter);
+ mainRouter.use('/auth', sensitiveIpRateLimiter, authRouter);
+ mainRouter.use('/me', authenticateAccess, isActive, dashboardRouter);
+ mainRouter.use('/chat', authenticateAccess, isActive, chatRouter);
+-mainRouter.use('/workers', workersRouter);
++// Demo hardening: worker search was mounted without authentication. Require a session.
++mainRouter.use('/workers', authenticateAccess, isActive, workersRouter);
+ mainRouter.use('/governments', governmentRouter);
+ mainRouter.use('/specializations', specializationRouter);
+index c0b7af5..7936207 100644
+--- a/.env.example
++++ b/.env.example
+@@ -94,3 +94,13 @@ CRON_ESCROW_RELEASE_CRON_INTERVAL=
+ # If omitted, push notifications are disabled and the server will continue to run.
+ # ===========================================
+ FIREBASE_SERVICE_ACCOUNT=
++
++# ===========================================
++# Demo mode (optional)
++# DEMO_MODE=true disables OTP delivery (SMS/WhatsApp) and returns the code in the
++# /auth/otp/send response as `data.devOtp`. Use only for public demos, never in production.
++# ===========================================
++DEMO_MODE=false
++# Numbers that may receive OTPs over WhatsApp while DEMO_MODE=true (comma separated,
++# international format). Every other number gets the code back in the API response.
++DEMO_WHATSAPP_ALLOWLIST=
+diff --git a/README.md b/README.md
+index f982189..38fed75 100644
+--- a/README.md
++++ b/README.md
+@@ -695,6 +695,28 @@ Online/offline status is tracked in Redis with TTL. Socket connection/disconnect
+ 
+ ---
+ 
++## Demo mode
++
++Set `DEMO_MODE=true` to run this API as a public demo. OTP delivery over SMS and WhatsApp is disabled in that mode: `POST /auth/otp/send` returns the generated code as `data.devOtp` and logs it, so a reviewer can sign in without a phone. Never enable it in production.
++
++### WhatsApp delivery in the demo
++
++The demo runs with a linked WhatsApp session, but it will only send to numbers listed in
++`DEMO_WHATSAPP_ALLOWLIST` (comma separated, international format). Any other number gets no
++message at all: the generated code is returned in the `POST /auth/otp/send` response as
++`data.devOtp` instead. That keeps a public demo from being usable to message strangers from
++the linked number. OTP rate limiting applies to every request either way.
++
++What a demo deployment can and cannot do without credentials:
++
++| Capability | Without credentials |
++| --- | --- |
++| OTP sign-in | Works - the code comes back in the response |
++| SMS / WhatsApp delivery | Disabled |
++| Push notifications | Disabled (no Firebase service account; the server logs a warning and keeps running) |
++| Paymob payments | Disabled until Paymob keys are set |
++| Image upload | Disabled until Cloudinary keys are set (this also blocks registration and the user seeds) |
++
+ ## External Providers
+ 
+ | Provider | Purpose | Config |
+diff --git a/src/controllers/AuthController.ts b/src/controllers/AuthController.ts
+index deb29ea..56cc746 100644
+--- a/src/controllers/AuthController.ts
++++ b/src/controllers/AuthController.ts
+@@ -58,9 +58,19 @@ export const requestOTP = asyncHandler<RequestOTPResponseDTO, RequestOTPRequestD
+ 
+   const { cooldown } = await rateLimitService.incrementSend(phoneNumber, method, deviceId);
+ 
+-  await authService.requestOTP(phoneNumber, method);
++  const otp = await authService.requestOTP(phoneNumber, method);
+ 
+-  res.status(200).send({ status: 'success', message: 'OTP sent successfully', data: { phoneNumber, method, cooldown } });
++  res.status(200).send({
++    status: 'success',
++    message: 'OTP sent successfully',
++    data: {
++      phoneNumber,
++      method,
++      cooldown,
++      // Demo mode only: delivery is disabled, so the code is returned instead of sent.
++      ...(process.env.DEMO_MODE === 'true' ? { devOtp: otp } : {}),
++    },
++  });
+ });
+ 
+ /**
+diff --git a/src/providers/SendOTPProvider.ts b/src/providers/SendOTPProvider.ts
+index 2f948d6..6930bd4 100644
+--- a/src/providers/SendOTPProvider.ts
++++ b/src/providers/SendOTPProvider.ts
+@@ -8,7 +8,7 @@ import AppError from '../errors/AppError.js';
+ import environment from '../configs/environment.js';
+ import { logger } from '../libs/winston.js';
+ import { Method } from '../domain/otp.entity.js';
+-import { sendMessage } from './whatsapp.js';
++import { sendMessage, normalizePhone, isWhatsAppConnected } from './whatsapp.js';
+ 
+ const { accountSid, authToken, virtualNumber } = environment.twilio;
+ 
+@@ -36,14 +36,37 @@ function getClient(): ReturnType<typeof twilio> {
+  * await SendOTPProvider('SMS', '123456', '+201234567890');
+  */
+ export default async function (method: Method, OTP: string, phoneNumber: string) {
+-  if (environment.nodeEnv === 'development') {
++  const demoMode = process.env.DEMO_MODE === 'true';
++
++  if (environment.nodeEnv === 'development' || demoMode) {
+     logger.info(`OTP: ${OTP} for ${phoneNumber} via ${method}`);
+   }
++
++  // Demo mode never sends SMS. WhatsApp is allowed only to numbers on
++  // DEMO_WHATSAPP_ALLOWLIST (comma separated, international format), so a public demo
++  // cannot be used to send messages from the linked number to anyone else.
++  // For every other number the code is returned in the /auth/otp/send response instead.
+   if (method === 'SMS') {
++    if (demoMode) return;
+     // await sendViaSMS(`Your OTP is ${OTP}`, phoneNumber);
+   } else if (method === 'WHATSAPP') {
+-    console.log(`Sending OTP ${OTP} to ${phoneNumber} via WhatsApp`);
+-    await sendMessage(`2${phoneNumber}`, `Your OTP is ${OTP}`);
++    const normalized = normalizePhone(phoneNumber);
++    if (demoMode) {
++      const allowlist = (process.env.DEMO_WHATSAPP_ALLOWLIST || '')
++        .split(',')
++        .map((entry) => normalizePhone(entry))
++        .filter(Boolean);
++      if (!allowlist.includes(normalized)) {
++        logger.info(`demo: WhatsApp delivery skipped for ${normalized} (not on the allowlist)`);
++        return;
++      }
++      if (!isWhatsAppConnected()) {
++        logger.warn(`demo: WhatsApp delivery skipped for ${normalized} (socket not connected)`);
++        return;
++      }
++    }
++    logger.info(`Sending OTP to ${normalized} via WhatsApp`);
++    await sendMessage(normalized, `Your OTP is ${OTP}`);
+   }
+ }
+ 
+diff --git a/src/providers/whatsapp.ts b/src/providers/whatsapp.ts
+index 36b8b55..f713d25 100644
+--- a/src/providers/whatsapp.ts
++++ b/src/providers/whatsapp.ts
+@@ -186,12 +186,29 @@ export async function connectWhatsApp(): Promise<void> {
+ 
+ // ─── Send Message ─────────────────────────────────────────
+ 
++/**
++ * Normalise a phone number to WhatsApp JID digits.
++ * Accepts international ('+201234567890', '00201234567890') and local Egyptian ('01234567890')
++ * input. Previously this code blindly prefixed '2', which turned '+201234567890' into
++ * '2201234567890' and made every international number undeliverable.
++ */
++export function normalizePhone(phone: string): string {
++  let digits = (phone || '').replace(/\D/g, '');
++  if (digits.startsWith('00')) digits = digits.slice(2);
++  if (digits.startsWith('0')) digits = `2${digits}`;
++  return digits;
++}
++
++export function isWhatsAppConnected(): boolean {
++  return sock !== null;
++}
++
+ export async function sendMessage(phone: string, message: string): Promise<void> {
+   if (!sock) {
+     throw new Error('WhatsApp not connected');
+   }
+ 
+-  const cleanPhone = phone.replace(/\D/g, '');
++  const cleanPhone = normalizePhone(phone);
+   const jid = `${cleanPhone}@s.whatsapp.net`;
+ 
+   try {
 diff --git a/src/routes/v1/api.ts b/src/routes/v1/api.ts
 index 0261b35..e36e103 100644
 --- a/src/routes/v1/api.ts
@@ -117,6 +355,20 @@ index 9c31230..0cc8215 100644
  }),);
  
  export type RequestOTPResponseDTO = z.infer<typeof RequestOTPResponseSchema>;
+diff --git a/src/server.ts b/src/server.ts
+index 31e4d9f..f3685a5 100644
+--- a/src/server.ts
++++ b/src/server.ts
+@@ -35,7 +35,8 @@ const startServer = async () => {
+     });
+     logger.info('✅ Cron worker started');
+ 
+-    // await connectWhatsApp();
++    // Enabled for the demo so the linked WhatsApp session can deliver OTPs.
++    await connectWhatsApp();
+     httpServer.listen(environment.backend.port, () =>
+       logger.info(`✅ Listening on port ${environment.backend.port}`)
+     );
 diff --git a/src/services/AuthService.ts b/src/services/AuthService.ts
 index 93b6fca..8be6c1e 100644
 --- a/src/services/AuthService.ts
