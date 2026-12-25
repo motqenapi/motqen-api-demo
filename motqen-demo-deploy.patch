@@ -1,8 +1,8 @@
 diff --git a/.env.example b/.env.example
-index c0b7af5..9db790c 100644
+index c0b7af5..050862d 100644
 --- a/.env.example
 +++ b/.env.example
-@@ -94,3 +94,14 @@ CRON_ESCROW_RELEASE_CRON_INTERVAL=
+@@ -94,3 +94,10 @@ CRON_ESCROW_RELEASE_CRON_INTERVAL=
  # If omitted, push notifications are disabled and the server will continue to run.
  # ===========================================
  FIREBASE_SERVICE_ACCOUNT=
@@ -13,10 +13,7 @@ index c0b7af5..9db790c 100644
 +# /auth/otp/send response as `data.devOtp`. Use only for public demos, never in production.
 +# ===========================================
 +DEMO_MODE=false
-+# Demo-only WhatsApp pairing route (POST /demo/whatsapp/pair). Inert unless
-+# DEMO_PAIR_NUMBER is set; the request must carry x-demo-pair-token: <DEMO_PAIR_TOKEN>.
-+DEMO_PAIR_NUMBER=
-+DEMO_PAIR_TOKEN=
+\ No newline at end of file
 diff --git a/README.md b/README.md
 index f982189..ad80f8e 100644
 --- a/README.md
@@ -49,27 +46,6 @@ index f982189..ad80f8e 100644
  ## External Providers
  
  | Provider | Purpose | Config |
-diff --git a/src/app.ts b/src/app.ts
-index 42737fa..ae70f16 100644
---- a/src/app.ts
-+++ b/src/app.ts
-@@ -8,6 +8,7 @@ import prismaClient from './libs/database.js';
- import swaggerUi from 'swagger-ui-express';
- import { asyncHandler } from './types/asyncHandler.js';
- import { generateOpenAPISpec } from './libs/openapi.js';
-+import demoRouter from './routes/demo.js';
- 
- const initApp = async () => {
-   const app = express();
-@@ -22,6 +23,8 @@ const initApp = async () => {
-   app.use(express.json());
- 
-   app.use('/api/v1', v1Router);
-+  // Demo-only pairing route; inert unless DEMO_PAIR_NUMBER is set.
-+  app.use('/demo', demoRouter);
- 
-   // Health check
-   app.get(
 diff --git a/src/controllers/AuthController.ts b/src/controllers/AuthController.ts
 index deb29ea..56cc746 100644
 --- a/src/controllers/AuthController.ts
@@ -146,7 +122,7 @@ index 2f948d6..cefae5e 100644
  }
  
 diff --git a/src/providers/whatsapp.ts b/src/providers/whatsapp.ts
-index 36b8b55..2da4467 100644
+index 36b8b55..e399f90 100644
 --- a/src/providers/whatsapp.ts
 +++ b/src/providers/whatsapp.ts
 @@ -91,6 +91,7 @@ async function useRedisAuthState(): Promise<{
@@ -173,7 +149,7 @@ index 36b8b55..2da4467 100644
          logger.info('✅ WhatsApp connected');
        }
      });
-@@ -186,16 +189,54 @@ export async function connectWhatsApp(): Promise<void> {
+@@ -186,16 +189,44 @@ export async function connectWhatsApp(): Promise<void> {
  
  // ─── Send Message ─────────────────────────────────────────
  
@@ -188,16 +164,6 @@ index 36b8b55..2da4467 100644
 +  if (digits.startsWith('00')) digits = digits.slice(2);
 +  if (digits.startsWith('0')) digits = `2${digits}`;
 +  return digits;
-+}
-+
-+export async function requestPairingCodeFor(number: string): Promise<string> {
-+  if (!sock) await connectWhatsApp();
-+  const started = Date.now();
-+  while (!sock && Date.now() - started < 15000) {
-+    await new Promise((resolve) => setTimeout(resolve, 500));
-+  }
-+  if (!sock) throw new Error('WhatsApp socket did not start');
-+  return sock.requestPairingCode(normalizePhone(number));
 +}
 +
 +export function isWhatsAppConnected(): boolean {
@@ -230,57 +196,6 @@ index 36b8b55..2da4467 100644
    } catch (err: any) {
      logger.error(`Failed to send message: ${err.message}`);
    }
-diff --git a/src/routes/demo.ts b/src/routes/demo.ts
-new file mode 100644
-index 0000000..ff06710
---- /dev/null
-+++ b/src/routes/demo.ts
-@@ -0,0 +1,45 @@
-+/**
-+ * @fileoverview Temporary pairing route for the public demo deployment.
-+ * Only active while DEMO_PAIR_NUMBER is set; every request must carry the
-+ * secret in the x-demo-pair-token header. The number never comes from the request.
-+ * @module routes/demo
-+ */
-+import { Router } from 'express';
-+import { requestPairingCodeFor } from '../providers/whatsapp.js';
-+import { logger } from '../libs/winston.js';
-+
-+const demoRouter = Router();
-+
-+demoRouter.post('/whatsapp/pair', async (req, res) => {
-+  const token = process.env.DEMO_PAIR_TOKEN;
-+  const number = process.env.DEMO_PAIR_NUMBER;
-+
-+  // Dead by default: no env vars, no route.
-+  if (!token || !number) {
-+    res.status(404).json({ error: 'Not found' });
-+    return;
-+  }
-+
-+  if (req.get('x-demo-pair-token') !== token) {
-+    res.status(401).json({ error: 'Unauthorized' });
-+    return;
-+  }
-+
-+  let lastError: Error | undefined;
-+  for (let attempt = 0; attempt < 4; attempt += 1) {
-+    try {
-+      const code = await requestPairingCodeFor(number);
-+      logger.info('demo: pairing code issued');
-+      res.status(200).json({ status: 'ok', code });
-+      return;
-+    } catch (error) {
-+      lastError = error as Error;
-+      await new Promise((resolve) => setTimeout(resolve, 2500));
-+    }
-+  }
-+
-+  logger.warn(`demo: pairing code request failed: ${lastError?.message}`);
-+  res.status(503).json({ status: 'error', message: lastError?.message ?? 'pairing unavailable' });
-+});
-+
-+export default demoRouter;
 diff --git a/src/routes/v1/api.ts b/src/routes/v1/api.ts
 index 0261b35..e36e103 100644
 --- a/src/routes/v1/api.ts
