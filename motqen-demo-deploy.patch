@@ -97,7 +97,7 @@ index deb29ea..56cc746 100644
  
  /**
 diff --git a/src/providers/SendOTPProvider.ts b/src/providers/SendOTPProvider.ts
-index 2f948d6..9ec6437 100644
+index 2f948d6..cefae5e 100644
 --- a/src/providers/SendOTPProvider.ts
 +++ b/src/providers/SendOTPProvider.ts
 @@ -8,7 +8,7 @@ import AppError from '../errors/AppError.js';
@@ -109,7 +109,7 @@ index 2f948d6..9ec6437 100644
  
  const { accountSid, authToken, virtualNumber } = environment.twilio;
  
-@@ -36,14 +36,27 @@ function getClient(): ReturnType<typeof twilio> {
+@@ -36,14 +36,32 @@ function getClient(): ReturnType<typeof twilio> {
   * await SendOTPProvider('SMS', '123456', '+201234567890');
   */
  export default async function (method: Method, OTP: string, phoneNumber: string) {
@@ -136,15 +136,44 @@ index 2f948d6..9ec6437 100644
 +      return;
 +    }
 +    logger.info(`Sending OTP to ${normalized} via WhatsApp`);
-+    await sendMessage(normalized, `Your OTP is ${OTP}`);
++    try {
++      await sendMessage(normalized, `Your OTP is ${OTP}`);
++    } catch (error) {
++      if (!demoMode) throw error;
++      logger.warn(`demo: WhatsApp send failed for ${normalized}: ${(error as Error).message}`);
++    }
    }
  }
  
 diff --git a/src/providers/whatsapp.ts b/src/providers/whatsapp.ts
-index 36b8b55..d7bdfc7 100644
+index 36b8b55..2da4467 100644
 --- a/src/providers/whatsapp.ts
 +++ b/src/providers/whatsapp.ts
-@@ -186,12 +186,34 @@ export async function connectWhatsApp(): Promise<void> {
+@@ -91,6 +91,7 @@ async function useRedisAuthState(): Promise<{
+ 
+ let sock: WASocket | null = null;
+ let isConnecting = false;
++let isOpen = false;
+ 
+ // 🔴 قفل socket
+ async function destroySocket() {
+@@ -149,6 +150,7 @@ export async function connectWhatsApp(): Promise<void> {
+       }
+ 
+       if (connection === 'close') {
++        isOpen = false;
+         const error = lastDisconnect?.error as Boom;
+         const statusCode = error?.output?.statusCode;
+ 
+@@ -173,6 +175,7 @@ export async function connectWhatsApp(): Promise<void> {
+       }
+ 
+       if (connection === 'open') {
++        isOpen = true;
+         logger.info('✅ WhatsApp connected');
+       }
+     });
+@@ -186,16 +189,54 @@ export async function connectWhatsApp(): Promise<void> {
  
  // ─── Send Message ─────────────────────────────────────────
  
@@ -162,12 +191,23 @@ index 36b8b55..d7bdfc7 100644
 +}
 +
 +export async function requestPairingCodeFor(number: string): Promise<string> {
-+  if (!sock) throw new Error('WhatsApp socket is not connected');
++  if (!sock) await connectWhatsApp();
++  const started = Date.now();
++  while (!sock && Date.now() - started < 15000) {
++    await new Promise((resolve) => setTimeout(resolve, 500));
++  }
++  if (!sock) throw new Error('WhatsApp socket did not start');
 +  return sock.requestPairingCode(normalizePhone(number));
 +}
 +
 +export function isWhatsAppConnected(): boolean {
-+  return sock !== null;
++  return sock !== null && isOpen;
++}
++
++/** True once a paired session exists in the store (no socket needed). */
++export async function hasWhatsAppSession(): Promise<boolean> {
++  const creds = await readData('creds');
++  return Boolean(creds && creds.registered);
 +}
 +
  export async function sendMessage(phone: string, message: string): Promise<void> {
@@ -180,6 +220,16 @@ index 36b8b55..d7bdfc7 100644
    const jid = `${cleanPhone}@s.whatsapp.net`;
  
    try {
+-    await sock.sendMessage(jid, { text: message });
++    await Promise.race([
++      sock.sendMessage(jid, { text: message }),
++      new Promise((_, reject) =>
++        setTimeout(() => reject(new Error('WhatsApp send timed out after 12s')), 12000)
++      ),
++    ]);
+   } catch (err: any) {
+     logger.error(`Failed to send message: ${err.message}`);
+   }
 diff --git a/src/routes/demo.ts b/src/routes/demo.ts
 new file mode 100644
 index 0000000..ff06710
@@ -258,16 +308,30 @@ index 9c31230..0cc8215 100644
  
  export type RequestOTPResponseDTO = z.infer<typeof RequestOTPResponseSchema>;
 diff --git a/src/server.ts b/src/server.ts
-index 31e4d9f..f3685a5 100644
+index 31e4d9f..7d4fa89 100644
 --- a/src/server.ts
 +++ b/src/server.ts
-@@ -35,7 +35,8 @@ const startServer = async () => {
+@@ -5,7 +5,7 @@ import prismaClient from './libs/database.js';
+ import redisClient from './libs/redis.js';
+ import { logger } from './libs/winston.js';
+ import { initSocketServer } from './socket/socketManager.js';
+-import { connectWhatsApp } from './providers/whatsapp.js';
++import { connectWhatsApp, hasWhatsAppSession } from './providers/whatsapp.js';
+ import { notificationWorker } from './workers/notifications.worker.js';
+ import { notificationQueue, cronQueue, contentdetection, webhookQueue } from './queue/queue.js';
+ import { cronWorker } from './workers/cron.worker.js';
+@@ -35,7 +35,13 @@ const startServer = async () => {
      });
      logger.info('✅ Cron worker started');
  
 -    // await connectWhatsApp();
-+    // Enabled for the demo so the linked WhatsApp session can deliver OTPs.
-+    await connectWhatsApp();
++    // Only connect when a paired session already exists. Starting an unpaired socket at
++    // boot burns WhatsApp's limited QR refs and kills any pairing attempt in progress.
++    if (await hasWhatsAppSession()) {
++      await connectWhatsApp();
++    } else {
++      logger.warn('⚠️ No paired WhatsApp session - socket not started (pairing route can start it)');
++    }
      httpServer.listen(environment.backend.port, () =>
        logger.info(`✅ Listening on port ${environment.backend.port}`)
      );
